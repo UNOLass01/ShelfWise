@@ -1,0 +1,184 @@
+# -----------------------------
+# General
+# -----------------------------
+# OS files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+
+# -----------------------------
+# Python
+# -----------------------------
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+env.bak/
+.virtualenv/
+
+# Pyenv
+.python-version
+
+# pip-wheel metadata
+pip-wheel-metadata/
+
+# Pytest
+.pytest_cache/
+.cache/
+
+# Coverage
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Mypy
+.mypy_cache/
+
+# Pyright / Pylance
+.pyright/
+.pylance/
+
+# VS Code settings and workspace
+.vscode/
+
+# JetBrains
+.idea/
+
+# IPython / Jupyter
+.ipynb_checkpoints
+
+# Local env files
+.env
+.env.*
+
+# Logs
+*.log
+logs/
+
+# SQLite
+*.db
+*.sqlite3
+
+# -----------------------------
+# Node / Frontend
+# -----------------------------
+node_modules/
+dist/
+build/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+package-lock.json
+yarn.lock
+
+# Vite cache (if present)
+.vite/
+
+# -----------------------------
+# Models, weights, large artifacts
+# -----------------------------
+# Ignore common large model files and caches
+models/
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.litertlm*
+*.xnnpack_cache_*
+gemma-*/
+
+# If you want to track certain small model files, remove or adjust the above patterns.
+
+# -----------------------------
+# Docker
+# -----------------------------
+docker-compose.override.yml
+.docker/
+
+# -----------------------------
+# Editors and IDEs
+# -----------------------------
+*.sublime-workspace
+*.sublime-project
+
+# macOS
+.AppleDouble
+._*
+
+# Windows image file caches
+Thumbs.db
+
+# -----------------------------
+# Build, distribution and packaging
+# -----------------------------
+__pypackages__/
+*.egg-info/
+dist/
+build/
+
+# compiled files
+*.exe
+*.dll
+*.so
+*.dylib
+
+# -----------------------------
+# Tests and coverage outputs
+# -----------------------------
+coverage/
+.coverage
+.pytest_cache/
+nose2.xml
+
+# -----------------------------
+# Misc
+# -----------------------------
+.vagrant/
+*~
+.cache/
+.mtn
+.idea/
+
+# Ignore local dev/run scripts that may contain secrets or environment specifics
+env/
+ops/.cache/
+
