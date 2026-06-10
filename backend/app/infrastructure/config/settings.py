@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
@@ -7,6 +9,6 @@ class Settings(BaseSettings):
     debug: bool = False
 
     class Config:
-        env_file = "./backend/.env"
+        env_file = Path(__file__).resolve().parents[3] / ".env"
 
 settings = Settings()
