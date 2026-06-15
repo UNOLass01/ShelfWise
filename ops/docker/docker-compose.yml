@@ -1,0 +1,38 @@
+version: "3.9"
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: warehousepass
+      POSTGRES_DB: warehouse_db
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U warehouse -d warehouse_db"]
+      interval: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ../../backend
+      dockerfile: ../ops/docker/Dockerfile.backend
+    env_file: ../env/.env
+    ports: ["8000:8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ../../backend:/app
+      - model_cache:/app/models
+
+  frontend:
+    build:
+      context: ../../frontend
+      dockerfile: ../ops/docker/Dockerfile.frontend
+    ports: ["5173:5173"]
+    depends_on: [backend]
+
+volumes:
+  pgdata:
+  model_cache:
