@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from sqlalchemy import (
-    Column, Integer, String, Text,
+    Boolean, Column, Integer, String, Text,
     ForeignKey, DateTime, UniqueConstraint,
 )
 from sqlalchemy.orm import relationship, DeclarativeBase
@@ -56,14 +56,15 @@ class StockItemModel(Base):
  
 class ScanLogModel(Base):
     __tablename__ = "scan_logs"
- 
-    id                = Column(Integer, primary_key=True, autoincrement=True)
-    product_id        = Column(Integer, ForeignKey("products.id"), nullable=False)
-    location_id       = Column(Integer, ForeignKey("locations.id"), nullable=False)
-    quantity_detected = Column(Integer, nullable=False)
-    confidence        = Column(String(16), default="low")  
-    raw_model_output  = Column(Text, default="")            
-    scanned_at        = Column(DateTime, default=datetime.now(timezone.utc))
+    id             = Column(Integer, primary_key=True, autoincrement=True)
+    product_id     = Column(Integer, ForeignKey("products.id"), nullable=True)
+    location_id    = Column(Integer, ForeignKey("locations.id"), nullable=True)
+    scanned_count  = Column(Integer, nullable=False)
+    recognized_sku = Column(String(64), nullable=True)
+    confidence     = Column(String(16), default="low")
+    image_hash     = Column(String(64), nullable=True)
+    barcode_detected = Column(Boolean, default=False)
+    created_at     = Column(DateTime, default=datetime.now(timezone.utc))
  
     product  = relationship("ProductModel", back_populates="scan_logs")
     location = relationship("LocationModel", back_populates="scan_logs")

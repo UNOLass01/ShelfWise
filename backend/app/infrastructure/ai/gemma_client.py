@@ -1,7 +1,39 @@
+from __future__ import annotations
+import re
+import logging
 from dataclasses import dataclass
-import os
+from collections.abc import Mapping
 from pathlib import Path
-from litert_lm import Backend, Content, Contents, Engine
+from litert_lm import Content, Contents, Engine, interfaces
+from app.infrastructure.ai.image_preprocessor import PreprocessResult
+from app.domain.exceptions import AIInferenceError
+
+logger = logging.getLogger(__name__)
+
+_UNKNOWN_SENTINELS = frozenset({"UNKNOWN", "N/A", "NONE", "-", "", "NULL", "NA"})
+_UNKNOWN_PHRASE_RE = re.compile(
+    r'not\s+(available|visible|found|shown|present|legible)|'
+    r'^\(.*\)$|^unavailable$|^not\b',
+    re.IGNORECASE,
+)
+
+_SKU_RE = re.compile(r'\b([A-Z][A-Z0-9]{1,}-[A-Z0-9]+)\b')
+_NAME_RE = re.compile(
+    r'(?:product is|this is an?|looks like an?|identified as|appears to be)\s+(.+?)(?:[.,]|$)',
+    re.IGNORECASE,
+)
+_CONF_HIGH = re.compile(r'\b(certain|clearly|definitely|sure)\b', re.I)
+_CONF_MED = re.compile(r'\b(probably|likely|think|believe|appears?|confident)\b', re.I)
+
+_BASE_PROMPT = (
+    "You are a warehouse inventory assistant. "
+    "Look at this product image and complete the following exactly:\n"
+    "PRODUCT: \n"
+    "SKU: \n"
+    "# If the SKU barcode or code is not visible, write only the word UNKNOWN\n"
+    "CONFIDENCE: "
+    "# write a percentage, e.g. 85%\n"
+)
 
 @dataclass
 class GemmaResult:
@@ -10,78 +42,203 @@ class GemmaResult:
     sku: str | None = None
     confidence: str = "low"
 
+    @property
+    def has_sku(self) -> bool:
+        return self.sku is not None
+
+    @property
+    def is_usable(self) -> bool:
+        return self.product_name is not None or self.sku is not None
+
+
 class GemmaClient:
-    def __init__(self, model_path: str):
-        resolved_model = self._resolve_model_path(model_path)
-        text_backend = self._backend_from_name(os.getenv("GEMMA_BACKEND", "cpu"))
-        vision_backend = self._backend_from_name(
-            os.getenv("GEMMA_VISION_BACKEND", "gpu")
+    """
+    Wrapper around LiteRT-LM Gemma 4 E2B-it for product classification.
+    Instantiate once at application startup via GemmaClient.build().
+    """
+
+    def __init__(self, engine: Engine, conversation) -> None:
+        self._engine = engine
+        self._conversation = conversation
+
+    @classmethod
+    def build(cls, model_path: str) -> "GemmaClient":
+        """Load the model from disk. Call once at startup — expensive."""
+        resolved_path = cls._resolve_model_path(model_path)
+        logger.info("Loading Gemma model from %s", resolved_path)
+        engine = Engine(
+            str(resolved_path),
+            vision_backend=interfaces.Backend.CPU(),
         )
+        conversation = engine.create_conversation()
+        logger.info("Gemma model loaded")
+        return cls(engine, conversation)
 
-        self.engine = Engine(
-            model_path=resolved_model,
-            backend=text_backend,
-            vision_backend=vision_backend,
-        )
-        self.conversation = self.engine.create_conversation()
+    def classify_image(
+        self,
+        image_bytes: bytes | PreprocessResult,
+        hint: str = "",
+    ) -> GemmaResult:
+        raw_image_bytes = self._extract_image_bytes(image_bytes)
+        if not raw_image_bytes:
+            raise AIInferenceError("image_bytes is empty")
 
-    def _resolve_model_path(self, model_path: str) -> str:
-        path = Path(model_path)
-        if path.is_file() and path.suffix == ".litertlm":
-            return str(path)
+        prompt = self._build_prompt(hint)
 
-        if path.is_dir():
-            candidates = sorted(path.glob("*.litertlm"))
-            if candidates:
-                return str(candidates[0])
+        try:
+            response = self._conversation.send_message(
+                Contents.of(
+                    Content.Text(prompt),
+                    Content.ImageBytes(raw_image_bytes),
+                ),
+            )
+        except Exception as exc:
+            logger.exception("Gemma inference failed")
+            raise AIInferenceError(f"Inference failed: {exc}") from exc
 
-        raise FileNotFoundError(
-            f"Could not find a .litertlm model file from path: {model_path}"
-        )
+        raw = self._extract_text(response)
+        logger.debug("Gemma raw output: %r", raw)
+        return self._parse(raw)
 
-    def _backend_from_name(self, name: str):
-        normalized = name.strip().lower()
-        if normalized == "cpu":
-            return Backend.CPU()
-        if normalized == "gpu":
-            return Backend.GPU()
-        if normalized == "npu":
-            return Backend.NPU()
-        raise ValueError(f"Unsupported backend: {name}")
+    # ── private ─────────────────────────────────────────────────────────
 
-    def classify_image(self, image_bytes: bytes, hint: str = "") -> GemmaResult:
-        prompt = (
+    @staticmethod
+    def _build_prompt(hint: str) -> str:
+        if not hint:
+            return _BASE_PROMPT
+        return (
             "You are a warehouse inventory assistant. "
-            "Look at this product image and respond ONLY with:\n"
+            f"Operator hint: {hint}\n"
+            "Look at this product image and complete the following exactly:\n"
             "PRODUCT: \n"
             "SKU: \n"
-            "CONFIDENCE: high|medium|low\n"
+            "# If the SKU barcode or code is not visible, write only the word UNKNOWN\n"
+            "CONFIDENCE: "
+            "# write a percentage, e.g. 85%\n"
         )
-        if hint:
-            prompt += f"Additional context: {hint}"
 
-        response = self.conversation.send_message(
-            Contents.of(
-                Content.Text(prompt),
-                Content.ImageBytes(image_bytes),
+    @staticmethod
+    def _extract_image_bytes(image_bytes: bytes | PreprocessResult) -> bytes:
+        if isinstance(image_bytes, PreprocessResult):
+            return image_bytes.image_bytes
+        return image_bytes
+    @staticmethod
+    def _resolve_model_path(model_path: str) -> Path:
+        path = Path(model_path)
+        repo_root = Path(__file__).resolve().parents[4]
+
+        search_paths = [path]
+        if not path.is_absolute():
+            search_paths.extend([
+                Path.cwd() / path,
+                repo_root / path,
+            ])
+
+        for candidate in search_paths:
+            if candidate.is_file() and candidate.suffix == ".litertlm":
+                return candidate
+            if candidate.is_dir():
+                candidates = sorted(candidate.glob("*.litertlm"))
+                if candidates:
+                    return candidates[0]
+
+        if not path.is_absolute():
+            fallback = repo_root / "models" / path.name
+            if fallback.is_dir():
+                candidates = sorted(fallback.glob("*.litertlm"))
+                if candidates:
+                    return candidates[0]
+        raise FileNotFoundError(f"No LiteRT-LM model file found at {model_path}")
+
+    @staticmethod
+    def _extract_text(response) -> str:
+        """Defensively unpack whatever the LiteRT-LM response looks like."""
+        if isinstance(response, Mapping):
+            content = response.get("content")
+            if isinstance(content, str):
+                return content.strip()
+            if isinstance(content, list):
+                parts = []
+                for item in content:
+                    if isinstance(item, Mapping):
+                        text = item.get("text")
+                        if isinstance(text, str):
+                            parts.append(text)
+                if parts:
+                    return "\n".join(parts).strip()
+        for attr in ("text", "content"):
+            if hasattr(response, attr):
+                val = getattr(response, attr)
+                if isinstance(val, str):
+                    return val.strip()
+        try:
+            return response.candidates[0].content.parts[0].text.strip()
+        except (AttributeError, IndexError):
+            pass
+        return str(response).strip()
+
+    @staticmethod
+    def _parse_confidence(raw: str) -> str:
+        val = raw.lower().strip().rstrip(".").split()[0] if raw.strip() else ""
+        if val in ("high", "medium", "low"):
+            return val
+        numeric = val.rstrip("%")
+        if numeric.isdigit():
+            pct = int(numeric)
+            if pct >= 75:
+                return "high"
+            if pct >= 40:
+                return "medium"
+            return "low"
+        return "low"
+
+    @staticmethod
+    def _parse(text: str) -> GemmaResult:
+        result = GemmaResult(raw_text=text)
+        lines: dict[str, str] = {}
+        for line in text.splitlines():
+            if ":" in line:
+                key, _, val = line.partition(":")
+                lines[key.strip().upper()] = val.strip()
+
+        if "PRODUCT" in lines and lines["PRODUCT"]:
+            result.product_name = lines["PRODUCT"]
+
+        if "SKU" in lines:
+            raw_sku = lines["SKU"].strip()
+            norm = raw_sku.upper().strip(".")
+            is_sentinel = (
+                norm in _UNKNOWN_SENTINELS
+                or bool(_UNKNOWN_PHRASE_RE.search(raw_sku))
             )
-        )
-        return self._parse(self._extract_text(response))
+            if not is_sentinel:
+                result.sku = norm
 
-    def _extract_text(self, response: dict) -> str:
-        content = response.get("content", [])
-        texts = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                texts.append(item.get("text", ""))
-        return "\n".join(part for part in texts if part)
+        if "CONFIDENCE" in lines:
+            result.confidence = GemmaClient._parse_confidence(lines["CONFIDENCE"])
 
-    def _parse(self, text: str) -> GemmaResult:
-        lines = {l.split(":")[0].strip(): l.split(":", 1)[-1].strip()
-                 for l in text.splitlines() if ":" in l}
-        return GemmaResult(
-            raw_text=text,
-            product_name=lines.get("PRODUCT"),
-            sku=lines.get("SKU"),
-            confidence=lines.get("CONFIDENCE", "low").lower(),
-        )
+        if result.product_name and result.has_sku:
+            return result
+
+        if not result.has_sku:
+            m = _SKU_RE.search(text)
+            if m:
+                result.sku = m.group(1)
+
+        if not result.product_name:
+            m = _NAME_RE.search(text)
+            if m:
+                result.product_name = m.group(1).strip()
+
+        if result.confidence == "low":
+            if _CONF_HIGH.search(text):
+                result.confidence = "high"
+            elif _CONF_MED.search(text):
+                result.confidence = "medium"
+
+        if not result.has_sku:
+            tokens = _SKU_RE.findall(text)
+            if tokens:
+                result.sku = tokens[0]
+
+        return result

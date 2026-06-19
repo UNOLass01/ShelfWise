@@ -1,127 +1,136 @@
-"""
-ShelfWise — Use Case: Identify Product From Image
-Calls Gemma 4 to extract a product name / SKU from an image,
-then matches the result against the database.
-
-Layering rules:
-  - Receives image bytes + a ProductRepository (injected).
-  - Returns an IdentificationResult DTO.
-  - Raises only domain exceptions (ProductNotFound, RecognitionFailed, …).
-  - Has zero knowledge of FastAPI, HTTP, or SQLAlchemy.
-"""
-
+from __future__ import annotations
 import logging
-
-from ..dto.scan_result_dto import IdentificationResult
-from ...domain.services.exceptions import (
-    AmbiguousRecognition,
-    ProductNotFound,
-    RecognitionFailed,
-)
-from app.infrastructure.ai.gemma_client import GemmaClient
+from app.infrastructure.ai.gemma_client import GemmaClient, GemmaResult
+from app.infrastructure.ai.image_preprocessor import ImagePreprocessor
+from app.infrastructure.ai.barcode_reader import BarcodeReader
 from app.infrastructure.db.repositories.product_repository import ProductRepository
+from app.application.dto.scan_result_dto import ScanResultDTO
+from app.domain.entities.product import Product
+from app.domain.exceptions import LowConfidenceError
 
 logger = logging.getLogger(__name__)
 
-# How confident Gemma must be before we skip fuzzy-matching and trust the SKU.
-_TRUSTED_CONFIDENCES = {"high"}
+_CONFIDENCE_RANK = {"high": 3, "medium": 2, "low": 1}
+_MIN_CONFIDENCE  = "medium"
 
 
 class IdentifyProductFromImage:
-    """
-    Identifies the product visible in a warehouse image.
-
-    Workflow
-    --------
-    1. Send image bytes to Gemma 4 → get raw text + parsed SKU/name.
-    2. If Gemma confidence is high AND an SKU was extracted → look up by SKU.
-    3. Otherwise fall back to fuzzy name search across all products.
-    4. If nothing matches → raise ProductNotFound or RecognitionFailed.
-    """
 
     def __init__(
         self,
-        gemma_client: GemmaClient,
-        product_repo: ProductRepository,
+        gemma: GemmaClient,
+        repo: ProductRepository,
+        preprocessor: ImagePreprocessor,
+        barcode_reader: BarcodeReader,
     ) -> None:
-        self._gemma = gemma_client
-        self._products = product_repo
-
-    # ─── Public API ──────────────────────────────────────────────────────────
+        self._gemma      = gemma
+        self._repo       = repo
+        self._pre        = preprocessor
+        self._barcode    = barcode_reader
 
     def execute(
         self,
-        image_bytes: bytes,
-        operator_hint: str = "",
-    ) -> IdentificationResult:
-        """
-        Parameters
-        ----------
-        image_bytes : raw bytes of the uploaded image.
-        operator_hint : optional free-text from the operator (e.g. "aisle A bolts").
+        raw_image_bytes: bytes,
+        hint: str = "",
+        require_min_confidence: bool = True,
+    ) -> ScanResultDTO:
 
-        Returns
-        -------
-        IdentificationResult with product details and confidence level.
+        pre = self._pre.process(raw_image_bytes)
 
-        Raises
-        ------
-        RecognitionFailed   — model could not parse a usable product name/SKU.
-        ProductNotFound     — model identified something but it's not in the DB.
-        AmbiguousRecognition — name matched multiple products; carries suggestions.
-        AIServiceUnavailable — Gemma timed out or threw an unexpected error.
-        """
-        logger.info("identify_product_from_image: calling Gemma")
-        gemma_result = self._gemma.classify_image(image_bytes, hint=operator_hint)
-
-        if not gemma_result.product_name:
-            raise RecognitionFailed(
-                f"Gemma returned no product name. Raw output: {gemma_result.raw_text!r}"
-            )
-
-        logger.info(
-            "Gemma result — product=%r  sku=%r  confidence=%s",
-            gemma_result.product_name,
-            gemma_result.sku,
-            gemma_result.confidence,
-        )
-
-        # ── Path 1: high confidence + explicit SKU ────────────────────────
-        if (
-            gemma_result.confidence in _TRUSTED_CONFIDENCES
-            and gemma_result.sku
-            and gemma_result.sku.upper() != "UNKNOWN"
-        ):
-            product = self._products.get_by_sku(gemma_result.sku.upper())
+        barcode = self._barcode.read(pre.image_bytes)
+        if barcode.is_usable:
+            product = self._repo.get_by_sku(barcode.sku)
             if product:
-                logger.info("Matched by SKU: %s", product.sku)
-                return IdentificationResult(
-                    product_id=product.id,
-                    sku=product.sku,
-                    product_name=product.name,
-                    confidence=gemma_result.confidence,
-                    raw_model_output=gemma_result.raw_text,
+                logger.info("Barcode hit: %s → %s", barcode.sku, product.name)
+                return ScanResultDTO.from_match(
+                    product=product,
+                    confidence="high",
+                    raw=f"BARCODE: {barcode.raw_value}",
+                    barcode_detected=True,
+                    image_hash=pre.image_hash,
                 )
 
-        # ── Path 2: fuzzy name search ─────────────────────────────────────
-        matches = self._products.search_by_name(gemma_result.product_name)
-
-        if not matches:
-            raise ProductNotFound(gemma_result.product_name)
-
-        if len(matches) > 1:
-            suggestions = [p.sku for p in matches[:5]]
-            raise AmbiguousRecognition(
-                product_name=gemma_result.product_name,
-                suggestions=suggestions,
+        if self._gemma is None:
+            return ScanResultDTO.from_no_match(
+                confidence="low",
+                raw="Gemma model unavailable",
+                suggestions=self._repo.list_all()[:5],
+                image_hash=pre.image_hash,
             )
 
-        product = matches[0]
-        logger.info("Matched by name fuzzy search: %s", product.sku)
-        return IdentificationResult(
-            product_id=product.id,
-            sku=product.sku,
-            product_name=product.name,
-            confidence=gemma_result.confidence,
-            raw_model_output=gemma_result.raw_text,
+        gemma_result: GemmaResult = self._gemma.classify_image(pre, hint=hint)
+        logger.info(
+            "Gemma result — sku=%r name=%r confidence=%s hash=%s",
+            gemma_result.sku, gemma_result.product_name,
+            gemma_result.confidence, pre.image_hash[:8],
         )
+
+        if not gemma_result.is_usable:
+            return ScanResultDTO.from_no_match(
+                confidence=gemma_result.confidence,
+                raw=gemma_result.raw_text,
+                suggestions=self._repo.list_all()[:5],
+                image_hash=pre.image_hash,
+            )
+
+        if require_min_confidence:
+            rank    = _CONFIDENCE_RANK.get(gemma_result.confidence, 0)
+            min_rank = _CONFIDENCE_RANK[_MIN_CONFIDENCE]
+            if rank < min_rank and not gemma_result.has_sku:
+                raise LowConfidenceError(gemma_result)
+
+        product = self._match(gemma_result)
+
+        if product:
+            return ScanResultDTO.from_match(
+                product=product,
+                confidence=gemma_result.confidence,
+                raw=gemma_result.raw_text,
+                barcode_detected=False,
+                image_hash=pre.image_hash,
+            )
+
+        return ScanResultDTO.from_no_match(
+            confidence=gemma_result.confidence,
+            raw=gemma_result.raw_text,
+            suggestions=self._rank_suggestions(gemma_result),
+            image_hash=pre.image_hash,
+        )
+
+    def _match(self, result: GemmaResult) -> Product | None:
+        if result.has_sku:
+            product = self._repo.get_by_sku(result.sku)
+            if product:
+                return product
+
+        if result.product_name:
+            candidates = self._repo.search_by_name(result.product_name, limit=1)
+            if candidates:
+                return candidates[0]
+
+        if result.product_name:
+            return self._fuzzy_match(result.product_name)
+
+        return None
+
+    def _fuzzy_match(self, name: str) -> Product | None:
+        query_words = set(name.lower().split())
+        best: tuple[int, Product | None] = (0, None)
+        for product in self._repo.list_all():
+            overlap = len(query_words & set(product.name.lower().split()))
+            if overlap > best[0]:
+                best = (overlap, product)
+        score, product = best
+        return product if score >= 1 else None
+
+    def _rank_suggestions(self, result: GemmaResult) -> list[Product]:
+        all_products = self._repo.list_all()
+        if not result.product_name:
+            return all_products[:5]
+        query_words = set(result.product_name.lower().split())
+        scored = sorted(
+            all_products,
+            key=lambda p: len(query_words & set(p.name.lower().split())),
+            reverse=True,
+        )
+        return scored[:5]

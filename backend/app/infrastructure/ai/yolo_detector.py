@@ -26,20 +26,25 @@ class YOLODetector:
 
     def _resolve_model_path(self, model_path: str) -> Path:
         path = Path(model_path)
-        if path.is_file():
-            return path.resolve()
+        repo_root = Path(__file__).resolve().parents[4]
 
-        backend_root = Path(__file__).resolve().parents[3]
-        candidate = (backend_root / model_path).resolve()
-        if candidate.is_file():
-            return candidate
+        search_paths = [path]
+        if not path.is_absolute():
+            search_paths.extend([
+                Path.cwd() / path,
+                repo_root / path,
+            ])
 
-        if path.is_dir():
-            default_file = path / "yolov8n.pt"
-            if default_file.is_file():
-                return default_file.resolve()
+        for candidate in search_paths:
+            if candidate.is_file():
+                return candidate.resolve()
+            if candidate.is_dir():
+                default_file = candidate / "yolov8n.pt"
+                if default_file.is_file():
+                    return default_file.resolve()
 
-        raise FileNotFoundError(f"Model not found at: {candidate}")
+        # Not found locally — return bare filename so Ultralytics auto-downloads it
+        return Path(path.name)
 
     def detect(self, image_bytes: bytes, conf_threshold: float = 0.4) -> DetectionResult:
         import io
